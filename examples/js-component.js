@@ -1,43 +1,183 @@
-class UiIconElement extends HTMLElement {  
+// Optional <ui-icon> element.
+// uiicons can write this file for you (see "export" and "component" in the README).
+// It fetches /uiicons/<name>.svg, which is the static export, not the Rust pack.
 
-    ui_name   = "home";
-    ui_size   = "24px";
-    ui_color  = "stroke";
-    ui_parser = new DOMParser();
+/*
 
-    constructor() {
-        super();
+  Example Usage:
+
+  <ui-icon name="home"></ui-icon>
+  <ui-icon name="settings" size="32px"></ui-icon>
+  <ui-icon name="heart" color="fill" size="20px"></ui-icon>
+  <ui-icon name="search" color="stroke" size="1.5rem"></ui-icon>
+
+*/
+
+class UiIconElement extends HTMLElement {
+  static observedAttributes = ["name", "size", "color"];
+
+  static cache = new Map();
+
+  #requestId = 0;
+  #abortController = null;
+
+  connectedCallback() {
+    this.style.display = "inline-flex";
+    this.style.alignItems = "center";
+    this.style.justifyContent = "center";
+    this.setAttribute("aria-hidden", "true");
+
+    this.render();
+  }
+
+  disconnectedCallback() {
+    this.#abortController?.abort();
+    this.#requestId++;
+  }
+
+  attributeChangedCallback(name, oldValue, newValue) {
+    if (oldValue === newValue || !this.isConnected) return;
+    this.render();
+  }
+
+  get iconName() {
+    return this.getAttribute("name") || "home";
+  }
+
+  get iconSize() {
+    return this.getAttribute("size") || "24px";
+  }
+
+  get iconColor() {
+    return (this.getAttribute("color") || "stroke").toLowerCase();
+  }
+
+  async render() {
+    const requestId = ++this.#requestId;
+
+    this.#abortController?.abort();
+    this.#abortController = new AbortController();
+
+    const { signal } = this.#abortController;
+
+    const name = this.iconName;
+    const size = this.iconSize;
+    const color = this.iconColor;
+
+    this.style.width = size;
+    this.style.height = size;
+
+    try {
+      const svg = await this.#loadIcon(name, signal);
+
+      // Ignore outdated requests.
+      if (requestId !== this.#requestId || !this.isConnected) {
+        return;
+      }
+
+      const icon = svg.cloneNode(true);
+
+      icon.setAttribute("width", "100%");
+      icon.setAttribute("height", "100%");
+      icon.setAttribute("aria-hidden", "true");
+      icon.setAttribute("focusable", "false");
+
+      if (color === "fill") {
+        icon.style.fill = "currentColor";
+        icon.style.stroke = "none";
+      } else if (color === "stroke") {
+        icon.style.fill = "none";
+        icon.style.stroke = "currentColor";
+      }
+
+      this.replaceChildren(
+        this.ownerDocument.importNode(icon, true)
+      );
+    } catch (error) {
+      if (error.name === "AbortError") return;
+
+      console.error(`[ui-icon] Failed to load "${name}"`, error);
+
+      if (requestId === this.#requestId) {
+        this.replaceChildren();
+      }
+    }
+  }
+
+  async #loadIcon(name, signal) {
+    if (!/^[a-zA-Z0-9_-]+$/.test(name)) {
+      throw new Error("Invalid icon name");
     }
 
-    connectedCallback() {
-        this.ui_name = this.getAttribute('name') || this.ui_name;
-        this.ui_size = this.getAttribute('size') || this.ui_size;
-        this.ui_color = this.getAttribute('color') || this.ui_color;
-        this.icon(this.ui_name);
+    let promise = UiIconElement.cache.get(name);
+
+    if (!promise) {
+      promise = fetch(
+        `/uiicons/${encodeURIComponent(name)}.svg`,
+        { signal }
+      )
+        .then(response => {
+          if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+          }
+
+          return response.text();
+        })
+        .then(source => this.#parseSvg(source))
+        .catch(error => {
+          UiIconElement.cache.delete(name);
+          throw error;
+        });
+
+      UiIconElement.cache.set(name, promise);
     }
 
-    async icon(name) {        
-        const icon = await this.fetchSVG(name);
-        const svg = this.ui_parser.parseFromString(icon.replace(/^"|"$|\\/g, ""), "image/svg+xml");
-        svg.documentElement.style.width = "100%";
-        svg.documentElement.style.height = "100%";
-        svg.documentElement.setAttribute("width",  "100%");
-        svg.documentElement.setAttribute("height", "100%");
-        if (this.ui_color === "fill") {
-            svg.documentElement.style.fill   = "currentColor";
-            svg.documentElement.style.stroke = "transparent";
-        } else if (this.ui_color === "stroke") {
-            svg.documentElement.style.fill   = "transparent";
-            svg.documentElement.style.stroke = "currentColor";
+    // Shared cache requests should not be aborted by individual elements.
+    return promise;
+  }
+
+  #parseSvg(source) {
+    const document = new DOMParser().parseFromString(
+      source,
+      "image/svg+xml"
+    );
+
+    const svg = document.documentElement;
+
+    if (
+      document.querySelector("parsererror") ||
+      svg.localName !== "svg" ||
+      svg.namespaceURI !== "http://www.w3.org/2000/svg"
+    ) {
+      throw new Error("Invalid SVG");
+    }
+
+    // Remove potentially dangerous elements.
+    svg.querySelectorAll(
+      "script, foreignObject, iframe, object, embed"
+    ).forEach(element => element.remove());
+
+    // Remove event handlers and dangerous URL references.
+    svg.querySelectorAll("*").forEach(element => {
+      for (const attr of [...element.attributes]) {
+        const name = attr.name.toLowerCase();
+        const value = attr.value.trim();
+
+        if (name.startsWith("on")) {
+          element.removeAttribute(attr.name);
         }
-        this.innerHTML = svg.documentElement.outerHTML;
-    }
 
-    async fetchSVG(name) {
-        const req = await fetch(`/uiicons/${name}.svg`);
-        return await req.text()
-    }
+        if (
+          ["href", "xlink:href"].includes(name) &&
+          !value.startsWith("#")
+        ) {
+          element.removeAttribute(attr.name);
+        }
+      }
+    });
 
+    return svg;
+  }
 }
-  
+
 customElements.define("ui-icon", UiIconElement);

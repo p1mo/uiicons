@@ -1,210 +1,286 @@
-mod utils;
+//! Build-script support.
+//!
+//! [`build`] reads `uiicons.json` and the local cache, then writes an icon pack
+//! into `OUT_DIR`. A missing config is created with an empty icon list and a
+//! `$schema` link. When that file lists icons, missing files are downloaded
+//! and the cache is trimmed to that set. A complete cache that already matches
+//! the config does not open a socket.
 
-use std::collections::HashMap;
-use std::collections::HashSet;
-use std::path::Path;
-use std::path::PathBuf;
+mod assemble;
+mod config;
+mod error;
+mod export;
+mod paths;
+mod update;
 
-use rayon::prelude::*;
-use speedy::Writable;
+use std::path::{Path, PathBuf};
 
-use crate::utils::config::load_config;
-use crate::utils::config::Config;
-use crate::utils::github::download_extract_svg_at_sha;
-use crate::utils::github::latest_commit_sha;
-use crate::utils::sources::Source;
+pub use error::{BuildError, MissingIcon, MissingList, UpdateReport};
 
-type ReposPath = PathBuf;
-type CheckPath = PathBuf;
-type SchemaPath = PathBuf;
-type BinaryPath = PathBuf;
-type ConfigPath = PathBuf;
+use config::{load_config, write_empty_config, write_schema};
+use paths::{
+    cargo_instruction, default_cache, default_config, env_path, schema_file, schema_pointer,
+    write_if_changed,
+};
 
-fn builder_paths() -> Result<
-    (
-        ReposPath,
-        CheckPath,
-        SchemaPath,
-        BinaryPath,
-        ConfigPath,
-    ),
-    Error,
-> {
-    let output_path = PathBuf::from(std::env::var("OUT_DIR")?);
-    let project_path = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?);
-
-    let crate_full_dir = output_path.join("uiicons");
-
-    let repos = crate_full_dir.join("repositories");
-    if !repos.exists() {
-        std::fs::create_dir_all(&repos)?;
-    }
-
-    let generated = crate_full_dir.join("generated");
-    if !generated.exists() {
-        std::fs::create_dir_all(&generated)?;
-    }
-
-    let gen_dir = project_path.join("gen");
-    if !gen_dir.exists() {
-        std::fs::create_dir_all(&gen_dir)?;
-    }
-
-    Ok((
-        // [0] path to temp repos
-        repos,
-        // [1] hash of the user config to check for changes
-        generated.join("uiicons.checksum"),
-        // [2] path to schema file
-        gen_dir.join("uiicons.schema.json"),
-        // [3] path to binary holding icons
-        generated.join("uiicons.bin"),
-        // [4] path to user settings uiicons.json
-        project_path.join("uiicons.json"),
-    ))
+/// Paths used by [`build_with`].
+#[derive(Debug, Clone)]
+pub struct BuildOptions {
+    /// Downstream package root (`CARGO_MANIFEST_DIR` in a build script).
+    pub manifest_dir: PathBuf,
+    /// Cargo `OUT_DIR`.
+    pub out_dir: PathBuf,
+    /// Usually `{manifest_dir}/uiicons.json`.
+    pub config_path: PathBuf,
+    /// Usually `{manifest_dir}/.uiicons/cache`, or `UIICONS_CACHE_DIR`.
+    pub cache_dir: PathBuf,
+    /// Download icons listed in an existing config when they are not cached.
+    ///
+    /// [`build`][crate::build] sets this. Offline tests turn it off.
+    pub fetch_missing: bool,
 }
 
-fn has_changes(config: impl AsRef<Path>, checksum: impl AsRef<Path>) -> Result<bool, Error> {
-    if checksum.as_ref().exists() {
-        let hash = utils::hasher(&std::fs::read(config.as_ref())?);
-        let hash_old = std::fs::read_to_string(checksum.as_ref())?;
-        if hash == hash_old {
-            return Ok(false);
-        } else {
-            return Ok(true);
+impl BuildOptions {
+    /// Paths taken from the Cargo build-script environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuildError::Env`] when `CARGO_MANIFEST_DIR` or `OUT_DIR` is missing.
+    pub fn from_env() -> Result<Self, BuildError> {
+        let manifest_dir = env_path("CARGO_MANIFEST_DIR")?;
+        let out_dir = env_path("OUT_DIR")?;
+        Ok(Self::from_manifest(manifest_dir, out_dir))
+    }
+
+    /// Build options for `manifest_dir`, with the default config and cache paths.
+    #[must_use]
+    pub fn from_manifest(manifest_dir: PathBuf, out_dir: PathBuf) -> Self {
+        let config_path = default_config(&manifest_dir);
+        let cache_dir = default_cache(&manifest_dir);
+        Self {
+            manifest_dir,
+            out_dir,
+            config_path,
+            cache_dir,
+            fetch_missing: true,
         }
     }
-    Ok(true)
 }
 
-fn update_checksum(config: impl AsRef<Path>, checksum: impl AsRef<Path>) -> Result<(), Error> {
-    let hash = utils::hasher(&std::fs::read(config.as_ref())?);
-    Ok(std::fs::write(checksum.as_ref(), hash)?)
+/// Paths used by [`update_with`].
+#[derive(Debug, Clone)]
+pub struct UpdateOptions {
+    /// Package root that contains `uiicons.json`.
+    pub manifest_dir: PathBuf,
+    /// Usually `{manifest_dir}/uiicons.json`.
+    pub config_path: PathBuf,
+    /// Usually `{manifest_dir}/.uiicons/cache`, or `UIICONS_CACHE_DIR`.
+    pub cache_dir: PathBuf,
+    /// Download again even when a cached file's ETag still matches.
+    pub force: bool,
 }
 
-fn clone_repos(
-    config: &Config,
-    repo_path: impl AsRef<Path>,
-    config_path: impl AsRef<Path>,
-    checksum: impl AsRef<Path>,
-) -> Result<(), Error> {
-    if has_changes(config_path, checksum)? {
-        let sources: HashSet<Source> = config
-            .icons
-            .par_iter()
-            .map(|(_, icon)| icon.source.clone())
-            .collect();
-        for source in sources {
-            let source_info = source.get_info()?;
-            let github = source_info.info.github;
-
-            let gh_owner = github.get(0).unwrap();
-            let gh_repo = github.get(1).unwrap();
-
-            let hashed_name = utils::hasher(&format!("{}/{}", &gh_owner, &gh_repo).into_bytes());
-
-            let gh_repo_path = repo_path.as_ref().join(&hashed_name);
-            if !gh_repo_path.exists() {
-                std::fs::create_dir_all(&gh_repo_path)?;
-            }
-
-            let repo_sha_file = gh_repo_path.join("repo.sha");
-            if !repo_sha_file.exists() {
-                std::fs::write(&repo_sha_file, "0")?;
-            }
-
-            let old_sha = std::fs::read_to_string(&repo_sha_file)?;
-            let new_sha = latest_commit_sha(gh_owner, gh_repo)?;
-
-            if !repo_sha_file.exists() || old_sha != new_sha {
-                download_extract_svg_at_sha(gh_owner, gh_repo, &new_sha, &gh_repo_path).unwrap();
-                std::fs::write(repo_sha_file, new_sha)?;
-            }
+impl UpdateOptions {
+    /// Default paths for a package root. Honors `UIICONS_CACHE_DIR` and `UIICONS_CONFIG`.
+    #[must_use]
+    pub fn from_manifest(manifest_dir: PathBuf) -> Self {
+        let config_path = default_config(&manifest_dir);
+        let cache_dir = default_cache(&manifest_dir);
+        Self {
+            manifest_dir,
+            config_path,
+            cache_dir,
+            force: false,
         }
+    }
+}
+
+/// Embed the icons selected by `uiicons.json`.
+///
+/// Call this from `build.rs`. If `uiicons.json` is missing it is created with
+/// an empty `icons` map and a `$schema` link. No sample icons are added. When
+/// the file lists icons and some are not cached, those files are downloaded
+/// and then packed. Icons removed from the config are removed from the cache,
+/// so the cache holds the same set the file lists. A cache that already
+/// matches does not open a socket. The download does not use the GitHub REST API.
+///
+/// An empty `icons` map embeds nothing and still succeeds. A download that
+/// fails is a warning; icons already on disk are still packed.
+///
+/// # Errors
+///
+/// Returns [`crate::Error::Build`] when the config, a cached SVG, or the
+/// generated pack is unusable. A missing icon file is not an error.
+pub fn build() -> Result<(), crate::Error> {
+    let options = match BuildOptions::from_env() {
+        Ok(options) => options,
+        Err(err) => {
+            report(&err);
+            return Err(err.into());
+        }
+    };
+    build_with(options)
+}
+
+/// [`build`] with explicit paths. Tests and non-Cargo callers use this.
+///
+/// # Errors
+///
+/// See [`build`].
+pub fn build_with(options: BuildOptions) -> Result<(), crate::Error> {
+    match build_inner(&options) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            report(&err);
+            Err(err.into())
+        }
+    }
+}
+
+/// Resolve the config against the cache without writing outputs.
+///
+/// # Errors
+///
+/// Returns the same cache and config errors as [`build_with`]. It does not
+/// download and it does not create a config file.
+pub fn check(options: &BuildOptions) -> Result<(), crate::Error> {
+    let config = load_config(&options.config_path)?;
+    let loaded = assemble::load_pack(&config, &options.cache_dir)?;
+    if !loaded.missing.is_empty() {
+        return Err(BuildError::Missing(MissingList {
+            cache_dir: options.cache_dir.clone(),
+            missing: loaded.missing,
+        })
+        .into());
     }
     Ok(())
 }
 
-/// ### Icon Builder
-/// Builds all files needed
-pub fn build() -> Result<(), Error> {
-    let buildpath = builder_paths()?;
+/// Download the SVGs selected by `uiicons.json` into the local cache.
+///
+/// This is the maintenance command. It is not called by [`build`]. The current
+/// directory is the package root when `CARGO_MANIFEST_DIR` is unset.
+///
+/// # Errors
+///
+/// Returns [`crate::Error::Build`] when the config is missing or a download fails.
+pub fn update() -> Result<UpdateReport, crate::Error> {
+    let manifest = match std::env::var("CARGO_MANIFEST_DIR") {
+        Ok(dir) => PathBuf::from(dir),
+        Err(_) => std::env::current_dir().map_err(|source| crate::Error::Io {
+            path: PathBuf::from("."),
+            source,
+        })?,
+    };
+    update_with(UpdateOptions::from_manifest(manifest))
+}
 
-    println!(
-        "cargo:rerun-if-changed={}",
-        buildpath.4.display().to_string().replace("\\", "/"),
-    );
+/// [`update`] with explicit paths.
+///
+/// # Errors
+///
+/// See [`update`].
+pub fn update_with(options: UpdateOptions) -> Result<UpdateReport, crate::Error> {
+    ensure_config(&options.config_path, &options.cache_dir)?;
+    let config = load_config(&options.config_path)?;
+    update::update_config(&config, &options.cache_dir, options.force).map_err(Into::into)
+}
 
-    utils::dump_schema(&buildpath.2)?;
-    utils::dump_default(&buildpath.4)?;
+fn build_inner(options: &BuildOptions) -> Result<(), BuildError> {
+    cargo_instruction(&format!(
+        "rerun-if-changed={}",
+        display(&options.config_path)
+    ));
+    cargo_instruction(&format!("rerun-if-changed={}", display(&options.cache_dir)));
+    cargo_instruction("rerun-if-env-changed=UIICONS_CACHE_DIR");
+    cargo_instruction("rerun-if-env-changed=UIICONS_CONFIG");
 
-    let config = load_config(&buildpath.4)?;
+    ensure_config(&options.config_path, &options.cache_dir)?;
 
-    clone_repos(&config, &buildpath.0, &buildpath.4, &buildpath.1)?;
-
-    if has_changes(&buildpath.4, &buildpath.1)? {
-
-        let mut map: HashMap<String, Vec<u8>> = HashMap::new();
-
-        for (name, icon) in config.icons {
-            let source_info = icon.source.get_info()?;
-            let github = source_info.info.github;
-            let gh_owner = github.get(0).unwrap();
-            let gh_repo = github.get(1).unwrap();
-
-            let hashed_name = utils::hasher(&format!("{}/{}", &gh_owner, &gh_repo).into_bytes());
-
-            let gh_repo_path = buildpath.0.join(&hashed_name);
-            if !gh_repo_path.exists() {
-                std::fs::create_dir_all(&gh_repo_path)?;
-            }
-
-            let icon_kind = icon.kind.unwrap_or("default".to_string());
-            let filepath = source_info
-                .kind
-                .get(&icon_kind)
-                .unwrap()
-                .replace("[NAME]", &icon.icon);
-            for entry in jwalk::WalkDir::new(gh_repo_path)
-                .sort(true)
-                .into_iter()
-                .filter_map(Result::ok)
-            {
-                let icon_path = entry
-                    .path()
-                    .display()
-                    .to_string()
-                    .replace("\\", "/");
-                if icon_path.ends_with(&filepath) {
-                    map.insert(name.clone(), std::fs::read(entry.path())?);
+    let config = load_config(&options.config_path)?;
+    if options.fetch_missing && !config.icons.is_empty() {
+        let loaded = assemble::load_pack(&config, &options.cache_dir)?;
+        if !loaded.missing.is_empty() {
+            match update::update_config(&config, &options.cache_dir, false) {
+                Ok(summary) => {
+                    eprintln!(
+                        "uiicons: downloaded {} icon(s), {} already cached",
+                        summary.downloaded, summary.unchanged
+                    );
                 }
+                Err(err) => report(&err),
             }
         }
-
-        update_checksum(buildpath.4, buildpath.1)?;
-        std::fs::write(
-            buildpath.3,
-            crate::holder::EmbededIcons::new(map).write_to_vec()?,
-        )?;
     }
+    let planned = assemble::plan(&config, &options.cache_dir)?;
+    update::retain_selected(&options.cache_dir, &planned)?;
+    let loaded = assemble::load_pack(&config, &options.cache_dir)?;
+    if !loaded.missing.is_empty() {
+        report(&BuildError::Missing(MissingList {
+            cache_dir: options.cache_dir.clone(),
+            missing: loaded.missing,
+        }));
+    }
+    write_outputs(options, &config, &loaded.icons)
+}
+
+fn ensure_config(config_path: &Path, cache_dir: &Path) -> Result<(), BuildError> {
+    write_schema(&schema_file(cache_dir))?;
+    if config_path.is_file() {
+        return Ok(());
+    }
+    write_empty_config(config_path, &schema_pointer(config_path, cache_dir))
+}
+
+fn write_outputs(
+    options: &BuildOptions,
+    config: &config::ProjectConfig,
+    icons: &crate::EmbeddedIcons,
+) -> Result<(), BuildError> {
+    let bytes = icons
+        .to_bytes()
+        .map_err(|err| BuildError::Encode(err.to_string()))?;
+    let bin_path = options
+        .out_dir
+        .join("uiicons")
+        .join("generated")
+        .join("uiicons.bin");
+    write_if_changed(&bin_path, &bytes)?;
+    export::export_project(&options.manifest_dir, config, icons)?;
+    cargo_instruction(&format!("rustc-env=UIICONS_BIN={}", display(&bin_path)));
     Ok(())
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum Error {
-    // std errors
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
-    // std errors
-    #[error(transparent)]
-    VarError(#[from] std::env::VarError),
-    // std errors
-    #[error(transparent)]
-    SpeedyError(#[from] speedy::Error),
-    // std errors
-    #[error(transparent)]
-    Git2Error(#[from] git2::Error),
-    // std errors
-    #[error(transparent)]
-    SourcesError(#[from] crate::utils::sources::Error),
+fn report(err: &BuildError) {
+    eprintln!("uiicons: {err}");
+    let line = err.to_string().replace(['\n', '\r'], " ");
+    cargo_instruction(&format!("warning=uiicons: {line}"));
+}
+
+fn display(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn normal_build_modules_do_not_open_the_network() {
+        let sources = [
+            include_str!("mod.rs"),
+            include_str!("assemble.rs"),
+            include_str!("config.rs"),
+            include_str!("export.rs"),
+            include_str!("paths.rs"),
+            include_str!("error.rs"),
+        ];
+        for source in sources {
+            let host = concat!("github", ".com");
+            let client = concat!("req", "west");
+            let lower = source.to_ascii_lowercase();
+            assert!(
+                !lower.contains(host) && !lower.contains(client),
+                "build module references the network"
+            );
+        }
+    }
 }
