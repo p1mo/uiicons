@@ -543,6 +543,6 @@ mod tests {
 
     #[test]
     fn version_is_unchanged() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.1.6");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.1.7");
     }
 }

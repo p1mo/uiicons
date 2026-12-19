@@ -21,7 +21,7 @@ IconPackBuilder ── dedupe bytes, explicit then automatic aliases
 EmbeddedIcons ── HashMap<name, blob index> + Vec<SVG>
     │
     ├─ uiicons.bin  (build script, include_bytes!)
-    └─ optional public/uiicons/*.svg
+    └─ optional export directory (only when opted in; not created by default)
 ```
 
 ## Why the old build cloned repositories
@@ -54,7 +54,7 @@ Optional dependencies: `serde`, `serde_json`, `schemars`, `reqwest` (blocking, r
 
 - Upstream filenames are case-sensitive. `Buildings/home-line` is not `buildings/home-line`.
 - Only Lucide publishes a sidecar this crate knows how to read. Other synonyms are either a built-in file alias or your config.
-- Static export writes one file per safe name, so the web server can address them. That duplicates bytes on disk. The binary pack does not.
+- Static export writes one file per safe name, so the web server can address them. That duplicates bytes on disk. The binary pack does not. The export directory is never created unless `export.directory` or `build!(export = "...")` sets it.
 - Qualified names are not exported as files.
 - The embedded binary format can change without a crate version bump while the line is 0.1.x. It is an `OUT_DIR` artifact, not a stable interchange format.
 - Remix Icon and thesvg have license terms that are stricter than MIT when the icons are republished as a collection. The crate does not do that; your distribution might. Read `LICENSES.md`.

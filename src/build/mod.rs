@@ -1,10 +1,9 @@
 //! Build-script support.
 //!
 //! [`build`] reads `uiicons.json` and the local cache, then writes an icon pack
-//! into `OUT_DIR`. A missing config is created with an empty icon list and a
-//! `$schema` link. When that file lists icons, missing files are downloaded
-//! and the cache is trimmed to that set. A complete cache that already matches
-//! the config does not open a socket.
+//! into `OUT_DIR`. A missing config is not created. When that file lists icons,
+//! missing files are downloaded and the cache is trimmed to that set. A
+//! complete cache that already matches the config does not open a socket.
 
 mod assemble;
 mod config;
@@ -17,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 pub use error::{BuildError, MissingIcon, MissingList, UpdateReport};
 
-use config::{load_config, write_empty_config, write_schema};
+use config::{empty_config, load_config, write_empty_config, write_schema};
 use paths::{
     cargo_instruction, default_cache, default_config, env_path, schema_file, schema_pointer,
     write_if_changed,
@@ -38,6 +37,13 @@ pub struct BuildOptions {
     ///
     /// [`build`][crate::build] sets this. Offline tests turn it off.
     pub fetch_missing: bool,
+    /// Project-relative directory for static SVG files.
+    ///
+    /// `None` follows `export.directory` in `uiicons.json`. Neither this field
+    /// nor a `component` block creates `public/` on its own. Set it from
+    /// [`crate::build!`] with `export = "public/uiicons"`, or set it here, to
+    /// opt in. A value here overrides the JSON directory.
+    pub export_directory: Option<String>,
 }
 
 impl BuildOptions {
@@ -63,6 +69,7 @@ impl BuildOptions {
             config_path,
             cache_dir,
             fetch_missing: true,
+            export_directory: None,
         }
     }
 }
@@ -97,15 +104,17 @@ impl UpdateOptions {
 
 /// Embed the icons selected by `uiicons.json`.
 ///
-/// Call this from `build.rs`. If `uiicons.json` is missing it is created with
-/// an empty `icons` map and a `$schema` link. No sample icons are added. When
-/// the file lists icons and some are not cached, those files are downloaded
-/// and then packed. Icons removed from the config are removed from the cache,
-/// so the cache holds the same set the file lists. A cache that already
-/// matches does not open a socket. The download does not use the GitHub REST API.
+/// Call this from `build.rs`. A missing `uiicons.json` is not created; the
+/// build embeds an empty pack and leaves the cache alone. When the file lists
+/// icons and some are not cached, those files are downloaded and then packed.
+/// Icons removed from the config are removed from the cache, so the cache
+/// holds the same set the file lists. A cache that already matches does not
+/// open a socket. The download does not use the GitHub REST API.
 ///
 /// An empty `icons` map embeds nothing and still succeeds. A download that
-/// fails is a warning; icons already on disk are still packed.
+/// fails is a warning; icons already on disk are still packed. No `public/`
+/// directory is created. Opt in with `build!(export = "...")` or
+/// `export.directory` in `uiicons.json`.
 ///
 /// # Errors
 ///
@@ -195,7 +204,12 @@ fn build_inner(options: &BuildOptions) -> Result<(), BuildError> {
     cargo_instruction("rerun-if-env-changed=UIICONS_CACHE_DIR");
     cargo_instruction("rerun-if-env-changed=UIICONS_CONFIG");
 
-    ensure_config(&options.config_path, &options.cache_dir)?;
+    write_schema(&schema_file(&options.cache_dir))?;
+    if !options.config_path.is_file() {
+        let config = empty_config();
+        let icons = crate::IconPackBuilder::new().finish()?;
+        return write_outputs(options, &config, &icons);
+    }
 
     let config = load_config(&options.config_path)?;
     if options.fetch_missing && !config.icons.is_empty() {
@@ -246,7 +260,12 @@ fn write_outputs(
         .join("generated")
         .join("uiicons.bin");
     write_if_changed(&bin_path, &bytes)?;
-    export::export_project(&options.manifest_dir, config, icons)?;
+    export::export_project(
+        &options.manifest_dir,
+        config,
+        icons,
+        options.export_directory.as_deref(),
+    )?;
     cargo_instruction(&format!("rustc-env=UIICONS_BIN={}", display(&bin_path)));
     Ok(())
 }

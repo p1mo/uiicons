@@ -6,6 +6,7 @@
 
 [![Crates.io](https://img.shields.io/crates/v/uiicons?style=for-the-badge)](https://crates.io/crates/uiicons)
 [![Documentation](https://img.shields.io/docsrs/uiicons?style=for-the-badge)](https://docs.rs/uiicons)
+[![Deps.rs Repository Dependencies](https://img.shields.io/deps-rs/repo/github/p1mo/uiicons?style=for-the-badge)](https://deps.rs/crate/uiicons/latest)
 [![License](https://img.shields.io/crates/l/uiicons?style=for-the-badge)](LICENSE_MIT)
 
 </div>
@@ -45,9 +46,11 @@ uiicons = { version = "0.1", features = ["build"] }
 uiicons = "0.1"
 ```
 
+The `build` feature is only needed in `build.rs` and for `uiicons-update`. Application code and `IconPackBuilder` work with the default features.
+
 ## Basic usage
 
-`uiicons.json`:
+`uiicons.json` (you create this; the build does not):
 
 ```json
 {
@@ -77,12 +80,15 @@ uiicons = "0.1"
 
 ```rust
 fn main() {
-    if let Err(err) = uiicons::build() {
+    // `uiicons::build()` is the same call. Neither creates a `public/` directory.
+    if let Err(err) = uiicons::build!() {
         eprintln!("{err}");
         std::process::exit(1);
     }
 }
 ```
+
+Application code, after that build script has run:
 
 ```rust
 fn main() {
@@ -92,7 +98,13 @@ fn main() {
 }
 ```
 
-`build()` reads `uiicons.json` and does not create one for you. If that file lists icons, the build downloads any that are not cached yet (from `raw.githubusercontent.com`, then jsDelivr — not the GitHub API) and embeds them. Icons you remove from the file are removed from `.uiicons/cache`, so the cache stays the same set. A cache that already matches is left alone. If a download fails, Cargo prints a warning and the build still succeeds with whatever is already cached.
+`embedded_icons!` only loads the pack from `UIICONS_BIN`. It does not write files.
+
+`build()` / `build!()` read `uiicons.json` and do not create one. A missing file embeds an empty pack and leaves the cache untouched. The JSON schema is still written next to the cache directory when its bytes change.
+
+If the file lists icons, any SVG that is not cached yet is downloaded from `raw.githubusercontent.com`, then jsDelivr. That path does not use the GitHub REST API. Icons you remove from the file are removed from `.uiicons/cache`, so the cache stays the same set. A cache that already matches is left alone and does not open a socket. If a download fails, Cargo prints a warning and the build still succeeds with whatever is already cached.
+
+A `public/` directory is not created unless you opt in. See [Web component](#web-component).
 
 You can still refresh icons yourself:
 
@@ -100,7 +112,7 @@ You can still refresh icons yourself:
 uiicons-update
 ```
 
-or, from Rust, `uiicons::update()?`. Then `cargo build` stays offline.
+or, from Rust, `uiicons::update()?`. Then `cargo build` stays offline when the cache is complete.
 
 ## Lookup
 
@@ -144,22 +156,52 @@ See [docs/ALIASES.md](docs/ALIASES.md). Short version:
 2. Automatic names fill whatever is left: `provider:key`, `provider:icon`, `provider:kind:icon`, the upstream stem, and known synonyms (`home` → Lucide/Phosphor `house`). They never override an explicit name.
 3. If two different SVGs want the same automatic name, that name is ambiguous. `get` returns `None`. `try_get` lists the canonical keys. Use a qualified name.
 
-In-memory packs use the same rules through `IconPackBuilder`, so custom aliases do not need a provider.
+In-memory packs use the same rules through `IconPackBuilder`, so custom aliases do not need a provider. No `build` feature and no `uiicons.json`:
+
+```rust
+use uiicons::{IconPackBuilder, IconSpec};
+
+fn main() -> Result<(), uiicons::PackError> {
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#;
+    let mut pack = IconPackBuilder::new();
+    pack.add(IconSpec {
+        key: "home",
+        svg,
+        provider: "lucide",
+        kind: "default",
+        icon: "house",
+        aliases: &["house-home"],
+        auto_aliases: &[],
+    })?;
+    let icons = pack.finish()?;
+    assert!(std::ptr::eq(
+        icons.get("home").unwrap(),
+        icons.get("lucide:house").unwrap()
+    ));
+    Ok(())
+}
+```
 
 ## Errors
 
-`build()` returns `uiicons::Error`. The display text is the message you want in CI. Prefer printing it, as in the `build.rs` above, instead of `unwrap()` (which shows the debug form).
+`build()` and `build!()` return `uiicons::Error`. The display text is the message you want in CI. Prefer printing it, as in the `build.rs` above, instead of `unwrap()` (which shows the debug form).
 
-Typical failures:
+Hard failures:
 
-- `uiicons.json` is missing or has no icons
 - unknown `source`
 - Google or Remix icon missing `category/name`
-- SVG missing from `.uiicons/cache`
 - cached file is empty or not an SVG
 - explicit alias collision
+- `export` directory is absolute or contains `..`
+- custom element name is not a lowercase hyphenated name, or `component` color is not `stroke`, `fill`, or `none`
 
-`try_get` distinguishes an empty name, an unknown name, and an ambiguous name.
+Not failures:
+
+- `uiicons.json` is missing (empty pack, cache left as it is)
+- `icons` is empty
+- an SVG is still missing after a download (Cargo warning; `uiicons-update --check` and `uiicons::check` fail)
+
+`try_get` distinguishes an empty name, an unknown name, and an ambiguous name. `get` returns `None` for all three.
 
 ## Cache
 
@@ -179,15 +221,18 @@ The pack is rewritten only when its bytes change, so a no-op rebuild does not to
 `uiicons-update` (and `uiicons::update()`) downloads **only the selected SVGs**, not whole repositories. Requests go to `raw.githubusercontent.com`, then to the jsDelivr mirror. They do not use `api.github.com`, so they do not spend the unauthenticated GitHub REST quota. Transient HTTP 429/5xx responses are retried. A stored ETag sends `If-None-Match`.
 
 ```text
-uiicons-update                  # current directory
-uiicons-update --manifest path/to/crate
-uiicons-update --force          # ignore ETags
-uiicons-update --check          # offline: fail if the cache is incomplete
+uiicons-update [--manifest DIR] [--config PATH] [--cache DIR] [--force] [--check]
 ```
 
-`--check` and `uiicons::build` never dial out. More in [docs/UPDATING.md](docs/UPDATING.md).
+`--check` and `uiicons::check` never open a socket. `build()` downloads only icons that are not cached yet. More in [docs/UPDATING.md](docs/UPDATING.md).
 
 ## Web component
+
+Static files are opt-in. `build()`, `build!()`, and a `component` block do not create `public/`.
+
+Any one of these writes filesystem-safe SVGs. A value passed from Rust overrides `export.directory` in the JSON.
+
+`uiicons.json`:
 
 ```json
 {
@@ -196,7 +241,28 @@ uiicons-update --check          # offline: fail if the cache is incomplete
 }
 ```
 
-`kind` here is the CSS mode (`stroke`, `fill`, or `none`), kept because older examples used that field. It is not a provider kind. The build writes one SVG per filesystem-safe name. Qualified names such as `lucide:house` are not written as files; use them from Rust. Serve `public/` at the site root and load `ui-icon.js`:
+`build.rs` macro (same directory, no `export` block required):
+
+```rust
+fn main() {
+    if let Err(err) = uiicons::build!(export = "public/uiicons") {
+        eprintln!("{err}");
+        std::process::exit(1);
+    }
+}
+```
+
+Or `BuildOptions`, which is what the macro sets:
+
+```rust
+fn main() -> Result<(), uiicons::Error> {
+    let mut options = uiicons::BuildOptions::from_env()?;
+    options.export_directory = Some("public/uiicons".into());
+    uiicons::build_with(options)
+}
+```
+
+`build!()` with no arguments only embeds icons. `kind` in `component` is the CSS mode (`stroke`, `fill`, or `none`), kept because older examples used that field. It is not a provider kind. `color` is the same field. The build writes one SVG per filesystem-safe name, plus `ui-icon.js` when `component` is set or `export.component` is true. Qualified names such as `lucide:house` are not written as files; use them from Rust. Serve the export directory at the site root and load `ui-icon.js`:
 
 ```html
 <script type="module" src="/uiicons/ui-icon.js"></script>

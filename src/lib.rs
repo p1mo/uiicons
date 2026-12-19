@@ -7,13 +7,12 @@
 //!
 //! # Offline builds
 //!
-//! [`build`] does not call the GitHub API. If `uiicons.json` is missing it is
-//! created with an empty `icons` map and a `$schema` link to the schema next
-//! to the cache. No sample icons are added. When the file lists icons, missing
-//! files are downloaded the same way [`update`] downloads them, and the cache
-//! is then trimmed so it holds only those icons. A cache that already matches
-//! the config is left untouched. A failed download is a warning; the build
-//! still succeeds.
+//! [`build`] does not call the GitHub API. A missing `uiicons.json` is left
+//! missing: the build embeds an empty pack and does not write a sample config
+//! or trim the cache. When the file lists icons, missing files are downloaded
+//! the same way [`update`] downloads them, and the cache is then trimmed so it
+//! holds only those icons. A cache that already matches the config is left
+//! untouched. A failed download is a warning; the build still succeeds.
 //!
 //! # Example
 //!
@@ -22,6 +21,18 @@
 //! ```ignore
 //! fn main() {
 //!     if let Err(err) = uiicons::build() {
+//!         eprintln!("{err}");
+//!         std::process::exit(1);
+//!     }
+//! }
+//! ```
+//!
+//! That call embeds icons. It does not create a `public/` directory. To also
+//! write static SVGs, opt in from the build macro or from `uiicons.json`:
+//!
+//! ```ignore
+//! fn main() {
+//!     if let Err(err) = uiicons::build!(export = "public/uiicons") {
 //!         eprintln!("{err}");
 //!         std::process::exit(1);
 //!     }
@@ -95,7 +106,11 @@ pub type EmbededIcons = EmbeddedIcons;
 /// environment variable. Invoke the macro from the package whose `build.rs`
 /// calls [`build`], not from this crate's own sources.
 ///
-/// [`build`]: crate::build
+/// This macro does not write files. A `public/` directory is created only when
+/// `build!(export = "...")` is used, or when `export.directory` is set in
+/// `uiicons.json`. A `component` block does not create one.
+///
+/// [`build`]: crate::build()
 #[macro_export]
 macro_rules! embedded_icons {
     () => {
@@ -110,4 +125,52 @@ macro_rules! embeded_icons {
     () => {
         $crate::embedded_icons!()
     };
+}
+
+/// Run [`build`] from `build.rs`, optionally exporting static files.
+///
+/// With no arguments this is [`build`]: icons are embedded and no `public/`
+/// directory is created. `export = "..."` writes filesystem-safe SVGs (and
+/// `ui-icon.js` when a component is configured) into that project-relative
+/// directory. It overrides `export.directory` in `uiicons.json`.
+///
+/// # Examples
+///
+/// ```ignore
+/// fn main() {
+///     if let Err(err) = uiicons::build!() {
+///         eprintln!("{err}");
+///         std::process::exit(1);
+///     }
+/// }
+/// ```
+///
+/// ```ignore
+/// fn main() {
+///     if let Err(err) = uiicons::build!(export = "public/uiicons") {
+///         eprintln!("{err}");
+///         std::process::exit(1);
+///     }
+/// }
+/// ```
+///
+/// [`build`]: crate::build()
+#[cfg(feature = "build")]
+#[macro_export]
+macro_rules! build {
+    () => {
+        $crate::build()
+    };
+    (export = $dir:literal) => {{
+        match $crate::BuildOptions::from_env() {
+            ::core::result::Result::Ok(mut options) => {
+                options.export_directory =
+                    ::core::option::Option::Some(::std::string::ToString::to_string($dir));
+                $crate::build_with(options)
+            }
+            ::core::result::Result::Err(err) => {
+                ::core::result::Result::Err(::core::convert::Into::into(err))
+            }
+        }
+    }};
 }
