@@ -11,8 +11,9 @@ pub(crate) fn export_project(
     manifest_dir: &Path,
     config: &ProjectConfig,
     icons: &EmbeddedIcons,
+    export_directory: Option<&str>,
 ) -> Result<(), BuildError> {
-    let Some(directory) = export_directory(manifest_dir, config)? else {
+    let Some(directory) = resolve_export_directory(manifest_dir, config, export_directory)? else {
         return Ok(());
     };
     for (name, svg) in icons.iter() {
@@ -35,18 +36,32 @@ pub(crate) fn export_project(
     Ok(())
 }
 
-fn export_directory(
+/// Directory to write, if the caller opted in.
+///
+/// `export_directory` (from [`crate::build!`] or [`crate::BuildOptions`]) wins.
+/// Otherwise `export.directory` in `uiicons.json` is used. A `component` block
+/// never implies `public/uiicons`.
+fn resolve_export_directory(
     manifest_dir: &Path,
     config: &ProjectConfig,
+    export_directory: Option<&str>,
 ) -> Result<Option<PathBuf>, BuildError> {
-    let relative = if let Some(export) = &config.export {
-        export.directory.as_str()
-    } else if config.component.is_some() {
-        "public/uiicons"
+    let relative = if let Some(directory) = nonempty(export_directory) {
+        directory
+    } else if let Some(directory) = config
+        .export
+        .as_ref()
+        .and_then(|export| nonempty(Some(export.directory.as_str())))
+    {
+        directory
     } else {
         return Ok(None);
     };
     Ok(Some(project_relative(manifest_dir, relative)?))
+}
+
+fn nonempty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
 }
 
 fn write_component(config: &ProjectConfig) -> bool {
@@ -159,5 +174,22 @@ mod tests {
         assert!(!safe_export_name("lucide:house"));
         assert!(!safe_export_name("action/home"));
         assert!(!safe_export_name(".hidden"));
+    }
+
+    #[test]
+    fn component_config_does_not_choose_public() {
+        let config: ProjectConfig =
+            serde_json::from_str(r#"{"component":{"name":"ui-icon"},"icons":{}}"#).unwrap();
+        let root = Path::new("/work");
+        assert!(resolve_export_directory(root, &config, None)
+            .unwrap()
+            .is_none());
+        let chosen = resolve_export_directory(root, &config, Some("public/uiicons"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(chosen, root.join("public").join("uiicons"));
+        assert!(resolve_export_directory(root, &config, Some("  "))
+            .unwrap()
+            .is_none());
     }
 }

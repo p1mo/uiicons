@@ -28,9 +28,10 @@ pub struct ProjectConfig {
     pub export: Option<ExportConfig>,
     /// Defaults for the optional `<ui-icon>` web component.
     ///
-    /// This block does not select icons. It only configures the generated
-    /// element. When it is present and `export` is omitted, files are written
-    /// to `public/uiicons`.
+    /// This block does not select icons and does not write files. It only
+    /// configures the generated element. Static files, including `ui-icon.js`,
+    /// are written only when `export.directory` is set or
+    /// [`crate::build!`] is called with `export = "..."`.
     #[serde(default)]
     pub component: Option<ComponentConfig>,
 }
@@ -56,10 +57,15 @@ pub struct IconConfig {
 }
 
 /// Static export of the embedded SVGs.
+///
+/// Omitted, or present without a non-empty `directory`, means no files are
+/// written. There is no implicit `public/` directory.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExportConfig {
     /// Directory relative to the package root, for example `public/uiicons`.
+    ///
+    /// Required to create that directory. The build does not invent one.
     pub directory: String,
     /// Also write `ui-icon.js` into that directory.
     #[serde(default)]
@@ -103,7 +109,23 @@ pub(crate) fn write_schema(path: &Path) -> Result<(), BuildError> {
     write_if_changed(path, json.as_bytes())
 }
 
+/// In-memory config used when `uiicons.json` is absent.
+///
+/// The file is not written. [`crate::build`] embeds an empty pack instead.
+pub(crate) fn empty_config() -> ProjectConfig {
+    ProjectConfig {
+        schema: default_schema(),
+        icons: BTreeMap::new(),
+        aliases: BTreeMap::new(),
+        export: None,
+        component: None,
+    }
+}
+
 /// Create `uiicons.json` with an empty icon map and a `$schema` link.
+///
+/// [`crate::update`] uses this so a first update has a file to fill in.
+/// [`crate::build`] does not.
 pub(crate) fn write_empty_config(path: &Path, schema: &str) -> Result<(), BuildError> {
     let value = serde_json::json!({
         "$schema": schema,

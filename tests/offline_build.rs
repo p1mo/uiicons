@@ -32,6 +32,7 @@ impl Project {
             config_path: self.root.join("uiicons.json"),
             cache_dir: self.root.join("cache"),
             fetch_missing: false,
+            export_directory: None,
         }
     }
 
@@ -295,6 +296,97 @@ fn export_writes_aliases_once_per_name_and_component() {
     let js = fs::read_to_string(dir.join("ui-icon.js")).unwrap();
     assert!(js.contains("customElements.define(\"ui-icon\""));
     assert!(!js.contains("__ELEMENT__"));
+}
+
+#[test]
+fn component_alone_does_not_create_public() {
+    let project = Project::new();
+    project.write_icon("radix", "packages/radix-icons/icons/home.svg", HOME);
+    fs::write(
+        project.root.join("uiicons.json"),
+        r#"{
+          "component": { "name": "ui-icon", "icon": "home", "size": "24px", "kind": "stroke" },
+          "icons": {
+            "home": { "source": "radix", "icon": "home" }
+          }
+        }"#,
+    )
+    .unwrap();
+    build_with(project.options()).unwrap();
+    assert!(
+        !project.root.join("public").exists(),
+        "component config must not create public/"
+    );
+}
+
+#[test]
+fn export_directory_option_writes_public_when_asked() {
+    let project = Project::new();
+    project.write_icon("radix", "packages/radix-icons/icons/home.svg", HOME);
+    fs::write(
+        project.root.join("uiicons.json"),
+        r#"{
+          "component": { "name": "ui-icon", "icon": "home", "kind": "stroke" },
+          "icons": {
+            "home": { "source": "radix", "icon": "home", "aliases": ["house-home"] }
+          }
+        }"#,
+    )
+    .unwrap();
+    let mut options = project.options();
+    options.export_directory = Some("public/uiicons".into());
+    build_with(options).unwrap();
+    let dir = project.root.join("public").join("uiicons");
+    assert_eq!(fs::read(dir.join("home.svg")).unwrap(), HOME.as_bytes());
+    assert!(dir.join("house-home.svg").is_file());
+    assert!(fs::read_to_string(dir.join("ui-icon.js"))
+        .unwrap()
+        .contains("customElements.define(\"ui-icon\""));
+}
+
+#[test]
+fn build_macro_export_writes_public_only_when_passed() {
+    let project = Project::new();
+    project.write_icon("radix", "packages/radix-icons/icons/home.svg", HOME);
+    fs::write(
+        project.root.join("uiicons.json"),
+        r#"{"icons":{"home":{"source":"radix","icon":"home"}}}"#,
+    )
+    .unwrap();
+    let _manifest = EnvVar::set("CARGO_MANIFEST_DIR", project.root.as_os_str());
+    let _out = EnvVar::set("OUT_DIR", project.root.join("out").as_os_str());
+    let _cache = EnvVar::set("UIICONS_CACHE_DIR", project.root.join("cache").as_os_str());
+
+    uiicons::build!().unwrap();
+    assert!(!project.root.join("public").exists());
+
+    uiicons::build!(export = "public/uiicons").unwrap();
+    assert_eq!(
+        fs::read(project.root.join("public/uiicons/home.svg")).unwrap(),
+        HOME.as_bytes()
+    );
+}
+
+struct EnvVar {
+    key: &'static str,
+    prev: Option<std::ffi::OsString>,
+}
+
+impl EnvVar {
+    fn set(key: &'static str, value: &std::ffi::OsStr) -> Self {
+        let prev = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvVar {
+    fn drop(&mut self) {
+        match self.prev.take() {
+            Some(value) => std::env::set_var(self.key, value),
+            None => std::env::remove_var(self.key),
+        }
+    }
 }
 
 #[test]

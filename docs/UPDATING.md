@@ -9,7 +9,7 @@
 3. Does nothing else when `uiicons.json` is missing or `icons` is empty. No sample config is written.
 4. When `icons` lists entries, downloads any selected file that is not cached yet, then deletes cached files the config no longer uses. The cache holds the same icons as `uiicons.json`.
 5. Deduplicates SVG bytes, applies alias rules, and writes `OUT_DIR/uiicons/generated/uiicons.bin` if the bytes changed.
-6. Exports static files when `export` or `component` is set.
+6. Exports static files only when asked: `export.directory` in `uiicons.json`, or `uiicons::build!(export = "public/uiicons")` / `BuildOptions.export_directory`. A `component` block does not create `public/`.
 7. Sets `UIICONS_BIN` so `uiicons::embedded_icons!()` can `include_bytes!` the pack.
 
 A download uses `raw.githubusercontent.com` and then jsDelivr. It does not call the GitHub REST API. `cargo test` for this crate does not need a token.
